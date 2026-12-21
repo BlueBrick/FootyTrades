@@ -22,20 +22,192 @@ jobs:
   collect:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
       - name: Collect settled soccer matches
         env:
           RESULTS_DATE: ${{ inputs.date }}
-        run: python -u scripts/fetch_results.py --date "$RESULTS_DATE"
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          python -u - --date "$RESULTS_DATE" <<'PYTHON'
+          """Collect Kalshi soccer results for a 24-hour window ending at Pacific midnight."""
+          import argparse
+          import json
+          import time
+          from concurrent.futures import ThreadPoolExecutor
+          from datetime import UTC, date, datetime, timedelta
+          from pathlib import Path
+          from threading import Lock
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode, quote
+          from urllib.request import urlopen
+          from zoneinfo import ZoneInfo
+
+          PACIFIC = ZoneInfo("America/Los_Angeles")
+          BASE = "https://external-api.kalshi.com/trade-api/v2/"
+          gate = Lock()
+
+
+          def get(path, **params):
+              url = BASE + path + "?" + urlencode(params, doseq=True)
+              for attempt in range(5):
+                  with gate:
+                      time.sleep(0.22)
+                  try:
+                      with urlopen(url, timeout=35) as response:
+                          return json.load(response)
+                  except (HTTPError, URLError, TimeoutError, ConnectionError, json.JSONDecodeError) as exc:
+                      if isinstance(exc, HTTPError) and exc.code not in (408, 429, 500, 502, 503, 504):
+                          raise
+                      if attempt == 4:
+                          raise
+                      time.sleep(2 ** attempt)
+
+
+          def window(day):
+              end = datetime.combine(day + timedelta(days=1), datetime.min.time(), PACIFIC)
+              end = end.astimezone(UTC)
+              return end - timedelta(hours=24), end
+
+
+          def fixtures(start, end):
+              # Include fixtures already underway at the boundary and recently updated older games.
+              seen = set()
+              for filters in (dict(minimum_start_date=(start-timedelta(days=1)).isoformat()),
+                              dict(min_updated_ts=int(start.timestamp())-1)):
+                  cursors = set()
+                  while True:
+                      page = get("milestones", type="soccer_tournament_multi_leg", limit=500, **filters)
+                      for match in page["milestones"]:
+                          if match["id"] in seen or datetime.fromisoformat(match["start_date"]) >= end:
+                              continue
+                          d = match["details"]
+                          if d.get("status") in ("postponed", "cancelled", "canceled", "not_started", "live"):
+                              continue
+                          if not d.get("main_game_event_ticker"):
+                              print("::warning::No match-winner event for", match["id"])
+                              continue
+                          seen.add(match["id"])
+                          yield match
+                      cursor = page.get("cursor")
+                      if not cursor:
+                          break
+                      if cursor in cursors:
+                          raise RuntimeError("Repeated milestones cursor")
+                      cursors.add(cursor)
+                      filters["cursor"] = cursor
+
+
+          def settlement(match):
+              ticker = match["details"]["main_game_event_ticker"]
+              reply = get("events/" + quote(ticker, safe=""), with_nested_markets="true")
+              markets = reply["event"].get("markets") or reply.get("markets") or []
+              times = [datetime.fromisoformat(m["settlement_ts"]) for m in markets
+                       if m.get("settlement_ts") and m.get("status") == "finalized"]
+              if not times:
+                  print("No finalized settlement:", ticker)
+                  return None
+              return max(times), match, markets
+
+
+          def scores(ids):
+              result = {}
+              for pos in range(0, len(ids), 50):
+                  page = get("live_data/batch", milestone_ids=ids[pos:pos+50])
+                  for item in page["live_datas"]:
+                      result[item["milestone_id"]] = item["details"]
+              return result
+
+
+          def normalize(ts, match, markets, score):
+              d = match["details"]
+              names = {(m.get("custom_strike") or {}).get("soccer_team"): m.get("yes_sub_title")
+                       for m in markets}
+              row = dict(kalshi_id=match["id"], title=match.get("title"),
+                         event_ticker=d["main_game_event_ticker"], competition=d.get("league"),
+                         kickoff_time=match["start_date"], settled_at=ts.isoformat(),
+                         is_neutral_venue=d.get("is_neutral_venue"))
+              pens = bool(score.get("show_penalties") or score.get("home_penalties")
+                          or score.get("away_penalties"))
+              row["is_pens"] = pens if score else None
+              pen_text = (score.get("penalties_text") or "").split("-")
+              extra = False
+              for i, side in enumerate(("home", "away")):
+                  team = d.get(side + "_team_id")
+                  row[side + "_team_kalshi_id"] = team
+                  row[side + "_team_name"] = names[team].removesuffix(" advances") if names.get(team) and team else None
+                  reg = score.get(side + "_regulation_score")
+                  total = score.get(side + "_same_game_score")
+                  row[side + "_score"] = reg
+                  row[side + "_before_shootout"] = total
+                  if reg is not None and total is not None and total > reg:
+                      extra = True
+                  row["pen_score_" + side] = (int(pen_text[i]) if pens and len(pen_text) == 2
+                                              and pen_text[i].isdigit() else None)
+              # Identical scores cannot distinguish goalless extra time from direct penalties.
+              row["is_et"] = True if extra else (False if score and not pens and d.get("is_ko") is False else None)
+              for side in ("home", "away"):
+                  a, b = row[side + "_score"], row[side + "_before_shootout"]
+                  row["et_goals_" + side] = b-a if extra and None not in (a, b) and b >= a else None
+              row["market_outcome"] = next((m.get("yes_sub_title") for m in markets
+                                                if m.get("result") == "yes"), None)
+              return row
+
+
+          def collect(day):
+              start, end = window(day)
+              candidates = list(fixtures(start, end))
+              print(f"{len(candidates)} candidates for [{start}, {end})")
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  settled = [v for v in pool.map(settlement, candidates) if v and start <= v[0] < end]
+              live = scores([match["id"] for _, match, _ in settled])
+              rows = []
+              for ts, match, markets in settled:
+                  data = live.get(match["id"], {})
+                  if not any(m.get("result") == "yes" for m in markets) and data.get("half") != "FT":
+                      print("::warning::Nonstandard settlement without a final score:", match["id"])
+                      continue
+                  if data.get("status") in ("live", "not_started", "postponed", "cancelled"):
+                      data = {}
+                  row = normalize(ts, match, markets, data)
+                  if None in (row["home_score"], row["away_score"]):
+                      print("::warning::Missing regulation score:", match["id"])
+                  rows.append(row)
+              return sorted(rows, key=lambda r: (datetime.fromisoformat(r["settled_at"]), r["kalshi_id"]))
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--date", help="Pacific results day YYYY-MM-DD (default yesterday)")
+              args = parser.parse_args()
+              today = datetime.now(PACIFIC).date()
+              day = date.fromisoformat(args.date) if args.date else today - timedelta(days=1)
+              if day >= today:
+                  parser.error("Choose a completed Pacific date.")
+              rows = collect(day)
+              path = Path("fetched_results") / f"{day}.json"
+              path.parent.mkdir(parents=True, exist_ok=True)
+              tmp = path.with_suffix(".tmp")
+              tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+              tmp.replace(path)
+              print(f"Wrote {len(rows)} matches to {path}")
+
+
+          if __name__ == "__main__":
+              main()
+          PYTHON
+
       - name: Commit results
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- data/results/*.json
+          git add -- fetched_results/*.json
           if git diff --cached --quiet; then exit 0; fi
           git commit -m "Update Kalshi soccer results"
           git pull --rebase origin "$GITHUB_REF_NAME"
