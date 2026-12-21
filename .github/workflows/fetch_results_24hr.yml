@@ -1,0 +1,42 @@
+name: Daily Kalshi soccer results
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+      timezone: America/Los_Angeles
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'Pacific results date (YYYY-MM-DD). Leave blank for yesterday.'
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kalshi-results
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Collect settled soccer matches
+        env:
+          RESULTS_DATE: ${{ inputs.date }}
+        run: python -u scripts/fetch_results.py --date "$RESULTS_DATE"
+      - name: Commit results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- data/results/*.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Update Kalshi soccer results"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
